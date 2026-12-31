@@ -9,8 +9,6 @@ on:
         description: "Dry Run?"
         default: false
         type: boolean
-  schedule:
-    - cron:  '30 5 * * *'
 
 env:
   # Changes per repo
