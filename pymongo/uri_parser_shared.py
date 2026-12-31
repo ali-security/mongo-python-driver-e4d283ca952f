@@ -39,6 +39,7 @@ from pymongo.client_options import _parse_ssl_options
 from pymongo.common import (
     INTERNAL_URI_OPTION_NAME_MAP,
     URI_OPTIONS_DEPRECATION_MAP,
+    URI_OPTIONS_VALIDATOR_MAP,
     _CaseInsensitiveDictionary,
     get_validated_options,
 )
@@ -201,7 +202,7 @@ def parse_host(entity: str, default_port: Optional[int] = DEFAULT_PORT) -> _Addr
             if all(c.isspace() or c.isdigit() for c in port):
                 for c in port:
                     if c.isspace():
-                        raise ValueError(f"Port contains whitespace character: {c!r}")
+                        raise ValueError("Port contains whitespace character")
 
             # A non-digit port indicates that the URI is invalid, likely because the password
             # or username were not escaped.
@@ -240,7 +241,12 @@ def _parse_options(opts: str, delim: Optional[str]) -> _CaseInsensitiveDictionar
             options.setdefault(key, []).append(value)
         else:
             if key in options:
-                warnings.warn(f"Duplicate URI option '{key}'.", stacklevel=2)
+                # An unrecognized key may be credential text and is not
+                # named.
+                if key.lower() in URI_OPTIONS_VALIDATOR_MAP:
+                    warnings.warn(f"Duplicate URI option '{key.lower()}'.", stacklevel=2)
+                else:
+                    warnings.warn("Duplicate URI option.", stacklevel=2)
             if key.lower() == "authmechanismproperties":
                 val = value
             else:
@@ -364,7 +370,9 @@ def _normalize_options(options: _CaseInsensitiveDictionary) -> _CaseInsensitiveD
     return options
 
 
-def validate_options(opts: Mapping[str, Any], warn: bool = False) -> MutableMapping[str, Any]:
+def validate_options(
+    opts: Mapping[str, Any], warn: bool = False, from_uri: bool = False
+) -> MutableMapping[str, Any]:
     """Validates and normalizes options passed in a MongoDB URI.
 
     Returns a new dictionary of validated and normalized options. If warn is
@@ -375,12 +383,18 @@ def validate_options(opts: Mapping[str, Any], warn: bool = False) -> MutableMapp
     :param warn: If ``True`` then warnings will be logged and
           invalid options will be ignored. Otherwise invalid options will
           cause errors.
+    :param from_uri: If ``True`` the options came from a connection string,
+          so an unrecognized key is not named in an error.
     """
-    return get_validated_options(opts, warn)
+    return get_validated_options(opts, warn, from_uri=from_uri)
 
 
 def split_options(
-    opts: str, validate: bool = True, warn: bool = False, normalize: bool = True
+    opts: str,
+    validate: bool = True,
+    warn: bool = False,
+    normalize: bool = True,
+    from_uri: bool = True,
 ) -> MutableMapping[str, Any]:
     """Takes the options portion of a MongoDB URI, validates each option
     and returns the options in a dictionary.
@@ -392,6 +406,10 @@ def split_options(
           during validation of options.
     :param normalize: If ``True`` (the default), renames all options to their
           internally-used names.
+    :param from_uri: If ``True`` (the default), the options came from a
+          connection string, so an unrecognized key is not named in an
+          error. Keys from DNS TXT records are named: they cannot be
+          credential text.
     """
     and_idx = opts.find("&")
     semi_idx = opts.find(";")
@@ -417,7 +435,9 @@ def split_options(
         options = _normalize_options(options)
 
     if validate:
-        options = cast(_CaseInsensitiveDictionary, validate_options(options, warn))
+        options = cast(
+            _CaseInsensitiveDictionary, validate_options(options, warn, from_uri=from_uri)
+        )
         if options.get("authsource") == "":
             raise InvalidURI("the authSource database cannot be an empty string")
 
@@ -455,7 +475,7 @@ def split_hosts(hosts: str, default_port: Optional[int] = DEFAULT_PORT) -> list[
         elif "%" in entity:
             raise InvalidURI(
                 "Percent-encoding is only allowed in Unix domain socket paths "
-                f"and IPv6 zone indexes, not in hostnames: {entity}"
+                "and IPv6 zone indexes, not in hostnames"
             )
         nodes.append(parse_host(node, port))
     return nodes
@@ -565,7 +585,7 @@ def _validate_uri(
         if "." in dbase:
             dbase, collection = dbase.split(".", 1)
         if _BAD_DB_CHARS.search(dbase):
-            raise InvalidURI('Bad database name "%s"' % dbase)
+            raise InvalidURI("Bad database name")
     else:
         dbase = None
 
@@ -578,7 +598,7 @@ def _validate_uri(
         hosts = host_part
 
     if "/" in hosts:
-        raise InvalidURI("Any '/' in a unix domain socket must be percent-encoded: %s" % host_part)
+        raise InvalidURI("Any '/' in a unix domain socket must be percent-encoded")
 
     fqdn = None
     srv_max_hosts = srv_max_hosts or options.get("srvMaxHosts")
