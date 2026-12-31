@@ -60,7 +60,7 @@ from bson.binary import (
     UuidRepresentation,
 )
 from bson.code import Code
-from bson.codec_options import CodecOptions, DatetimeConversion
+from bson.codec_options import CodecOptions, DatetimeConversion, TypeDecoder, TypeRegistry
 from bson.datetime_ms import _DATETIME_ERROR_SUGGESTION
 from bson.dbref import DBRef
 from bson.errors import InvalidBSON, InvalidDocument
@@ -400,6 +400,68 @@ class TestBSON(unittest.TestCase):
             decode(b"\x0b\x00\x00\x00\x02field\x00")
         # Assert that the InvalidBSON error message is not empty.
         self.assertTrue(str(ctx.exception))
+
+    def test_truncated_array_element_rejected(self):
+        # PYTHON-6256: an array element truncated by the end of its
+        # sub-document must be rejected, matching the pure-Python decoder.
+        bad_bsons = [
+            # Int64 value extends past the end of the array sub-document.
+            (
+                "truncated int64 element",
+                b"\x13\x00\x00\x00\x04\x61\x00\x0b\x00\x00\x00\x12\x04\x0a\x09\x00\x00\x00\x00",
+            ),
+            # Code with scope value extends past the end of the array
+            # sub-document.
+            (
+                "truncated code_w_scope element",
+                b"\x13\x00\x00\x00\x04\x61\x00\x0b\x00\x00\x00\x0f\xff\x0a\x00\x00\x00\x00",
+            ),
+        ]
+        for description, data in bad_bsons:
+            with self.subTest(description, bad_bson=data):
+                self.assertFalse(is_valid(data))
+                with self.assertRaises(InvalidBSON):
+                    decode(data)
+                with self.assertRaises(InvalidBSON):
+                    decode(bytearray(data))
+                with self.assertRaises(InvalidBSON):
+                    decode(memoryview(data))
+                with self.assertRaises(InvalidBSON):
+                    decode(array.array("B", data))
+                with self.assertRaises(InvalidBSON):
+                    list(decode_iter(data))
+                with self.assertRaises(InvalidBSON):
+                    decode_all(data)
+                with mmap.mmap(-1, len(data)) as mm:
+                    mm.write(data)
+                    mm.seek(0)
+                    with self.assertRaises(InvalidBSON):
+                        decode(mm)
+                    with self.assertRaises(InvalidBSON):
+                        decode_all(mm)
+
+    def test_truncated_array_element_not_read_past_buffer(self):
+        # PYTHON-6256: the Int64 array element below starts 3 bytes before
+        # the end of the buffer. Its value must be rejected before it is
+        # read, so no out-of-bounds bytes ever reach a type decoder.
+        decoded = []
+
+        class RecordingInt64Decoder(TypeDecoder):
+            bson_type = Int64
+
+            def transform_bson(self, value):
+                decoded.append(value)
+                return value
+
+        opts = CodecOptions(type_registry=TypeRegistry([RecordingInt64Decoder()]))
+        data = b"\x13\x00\x00\x00\x04\x61\x00\x0b\x00\x00\x00\x12\x04\x0a\x09\x00\x00\x00\x00"
+        for buf in (data, bytearray(data), memoryview(data)):
+            with self.subTest(buffer_type=type(buf).__name__):
+                with self.assertRaises(InvalidBSON):
+                    decode(buf, opts)
+                with self.assertRaises(InvalidBSON):
+                    decode_all(buf, opts)
+                self.assertEqual(decoded, [])
 
     def test_data_timestamp(self):
         self.assertEqual(
@@ -1276,6 +1338,22 @@ class TestBSON(unittest.TestCase):
         with self.assertRaisesRegex(InvalidDocument, "Invalid document:") as cm:
             encode(doc)
         self.assertEqual(cm.exception.document, doc)
+
+    def test_binary_length_accounts_for_header(self):
+        size = 20
+        binary_length = 12  # 5 more than the actual 7 bytes
+
+        payload = b""
+        payload += struct.pack("<i", size)  # document size
+        payload += b"\x05"  # type = Binary
+        payload += b"a\x00"  # key "a"
+        payload += struct.pack("<I", binary_length)  # Binary length (inflated)
+        payload += b"\x00"  # subtype 0
+        payload += b"\x41" * 7  # value
+        payload += b"\x00"  # EOO
+
+        with self.assertRaises(InvalidBSON):
+            decode(payload)
 
 
 class TestCodecOptions(unittest.TestCase):
